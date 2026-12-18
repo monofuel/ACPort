@@ -1,7 +1,10 @@
 import
-  std/[json, locks, options, os, posix],
+  std/[json, locks, options, os],
   acport,
   acport/connection
+
+when defined(posix):
+  import std/posix
 
 type State = object
   lock: Lock
@@ -85,6 +88,8 @@ proc extension(context: RequestContext, name: string, params: JsonNode, data: po
   let state = cast[ptr State](data)
   case name
   of "_caps": result = context.connection.settings()
+  of "_authEnvironment":
+    result = %*{"base": getEnv("ACPORT_AUTH_BASE"), "override": getEnv("ACPORT_AUTH_OVERRIDE")}
   of "_setup":
     withLock state.lock: result = parseJson(localText(state.lastRequest))
   of "_host":
@@ -102,11 +107,26 @@ proc extension(context: RequestContext, name: string, params: JsonNode, data: po
 
 proc main() =
   ## Serve coverage tests or run a harmless interactive authentication subprocess.
+  if paramCount() == 2 and paramStr(1) == "--terminal-fixture":
+    case paramStr(2)
+    of "relay":
+      stdout.write("relay")
+      quit(0)
+    of "unicode":
+      stdout.write(getEnv("ACPORT_UNICODE"))
+      quit(7)
+    of "wait":
+      stdout.write("ready")
+      stdout.flushFile()
+      sleep(30_000)
+      quit(0)
+    else: quit(1)
   if paramCount() > 0 and paramStr(paramCount()) == "--terminal-auth":
-    doAssert isatty(0) == 1 and isatty(1) == 1 and isatty(2) == 1
+    when defined(posix):
+      doAssert isatty(0) == 1 and isatty(1) == 1 and isatty(2) == 1
     doAssert getEnv("ACPORT_AUTH_OVERRIDE") == "terminal"
     doAssert getEnv("ACPORT_AUTH_BASE") == "retained"
-    doAssert getCurrentDir().normalizedPath() == getEnv("ACPORT_AUTH_CWD").normalizedPath()
+    doAssert sameFile(getCurrentDir(), getEnv("ACPORT_AUTH_CWD"))
     quit(0)
   let failFile = getEnv("ACPORT_INIT_FAIL_FILE")
   if failFile.len > 0 and fileExists(failFile): quit(1)
@@ -133,10 +153,13 @@ proc main() =
       systemPromptOverride: paramCount() == 0 or paramStr(1) != "append-only",
       promptCapabilities: PromptCapabilities(image: true, audio: true, embeddedContext: true),
       mcpCapabilities: McpCapabilities(http: true, sse: true))
+  const authOverride = when defined(windows): "Acport_Auth_Override" else: "ACPORT_AUTH_OVERRIDE"
+  let authEnvironment = newJObject()
+  authEnvironment[authOverride] = %"terminal"
   let agent = newAcpAgent("coverage", "1", handlers, @[
     %*{"id": "agent", "name": "Fixture"},
     %*{"id": "terminal", "name": "Fixture terminal", "type": "terminal", "args": ["--terminal-auth"],
-      "env": {"ACPORT_AUTH_OVERRIDE": "terminal"}, "_meta": {"auth": true}}], options = options)
+      "env": authEnvironment, "_meta": {"auth": true}}], options = options)
   defer: agent.close()
   agent.runStdioAgent(workerThreads = 4)
 

@@ -2,7 +2,7 @@ import
   std/[json, locks, monotimes, options, os, osproc, strtabs, strutils, tempfiles, times, unittest],
   acport,
   acport/connection,
-  ./agent_profiles
+  ./[agent_profiles, fixture_paths]
 
 type
   Capture = object
@@ -91,7 +91,7 @@ proc connectAgent(state: ptr Capture): AcpClient =
       onElicitationForm: if state.agent == claude: onForm else: nil,
       onElicitationUrl: if state.agent == claude: onUrl else: nil, userData: state))
   try:
-    result.connect(if state.relay: absolutePath("build/agent-relay") else: command.command,
+    result.connect(if state.relay: fixturePath("agent-relay") else: command.command,
       if state.relay: @[] else: command.args, environment = command.environment)
     let info = result.initialize(60_000)
     if not state.relay: state.agent.authenticateAgent(result, info)
@@ -132,8 +132,11 @@ proc pollPrompt(session: AcpSession, text: string): PromptResponse =
 
 proc runLive*(agent: TestAgent, relay: bool) =
   ## Validate real turns, persisted context, permissions, and cancellation.
+  let temporaryDirectory = createTempDir("acport-live-", "")
+  defer: removeDir(temporaryDirectory)
   let
-    directory = createTempDir("acport-live-", "")
+    # Codex's session-list filter compares the cwd with the stored canonical path.
+    directory = when defined(macosx): expandFilename(temporaryDirectory) else: temporaryDirectory
     state = cast[ptr Capture](allocShared0(sizeof(Capture)))
   initLock(state.lock)
   state.agent = agent
@@ -141,7 +144,6 @@ proc runLive*(agent: TestAgent, relay: bool) =
   writeFile(state.logPath("events.jsonl"), "")
   writeFile(state.logPath("stderr.log"), "")
   defer:
-    removeDir(directory)
     freeText(state.text)
     deinitLock(state.lock)
     deallocShared(state)
@@ -267,11 +269,16 @@ proc runLive*(agent: TestAgent, relay: bool) =
 proc preflight*(agent: TestAgent) =
   ## Fail rather than skip when the integration prerequisites are unavailable.
   let command = agent.agentCommand()
+  let adapterArgs = if agent == grok: newSeq[string]() else: command.args
+  if adapterArgs.len > 0:
+    doAssert command.command.len > 0, "Node.js is required for the " & $agent & " npm adapter"
+    doAssert fileExists(adapterArgs[0]), "Missing " & $agent & " ACP entry point; see make integration-setup"
   doAssert command.command.len > 0 and fileExists(command.command), "Missing " & $agent & " ACP executable; see make integration-setup"
-  let version = execProcess(command.command, args = @["--version"], options = {}).strip()
+  let version = execProcess(command.command, args = adapterArgs & @["--version"], options = {}).strip()
   case agent
   of codex:
-    doAssert findExe("codex").len > 0, "An authenticated Codex CLI is required"
+    when not defined(windows):
+      doAssert findExe("codex").len > 0, "An authenticated Codex CLI is required"
     doAssert version.endsWith(CodexAdapterVersion), "Expected codex-acp " & CodexAdapterVersion
   of claude:
     doAssert version == ClaudeAdapterVersion, "Expected claude-agent-acp " & ClaudeAdapterVersion
